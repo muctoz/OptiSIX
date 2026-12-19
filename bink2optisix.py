@@ -93,7 +93,9 @@ ON = (1, 255)
 ENVIRONMENT = [
     ("DisableRayTracing", "LARP_RT", "off", ON),
     ("TextureReduction", "LARP_MIP_BIAS", "3", (3, 3)),
-    ("TextureReduction", "LARP_MIP_BIAS", "6", (4, 255)),
+    ("TextureReduction", "LARP_MIP_BIAS", "6", (4, 4)),
+    ("TextureReduction", "LARP_MIP_BIAS", "10", (5, 5)),
+    ("TextureReduction", "LARP_MIP_BIAS", "15", (6, 255)),
 ]
 
 # (ini key, RVA, expected, written, (lowest, highest) ini value that applies it)
@@ -103,7 +105,14 @@ PATCHES = [(*switch, ON) for switch in SWITCHES]
 # `call 0x45F460 / mov rax, [0xA02CF00] / vmovaps xmm7, xmm0` (that setting, clamped to >= 1 in
 # some modes) becomes `vmovss xmm7, [one of the game's constants] / mov rax, [0xA02CF00] / nop`.
 LOD_RVA, LOD_INSN = 0x3E573E6, "e8758060fc488b050e5b1d06c5f828f8"
-LOD_CONSTS = {1: (0.25, 0x6159CA4), 2: (0.1, 0x5FC7020), 3: (0.05, 0x6159B18)}    # by LODReduction
+LOD_CONSTS = {
+    1: (0.25, 0x6159CA4),
+    2: (0.1, 0x5FC7020),
+    3: (0.05, 0x6159B18),
+    4: (0.01, None),
+    5: (0.001, None),
+    6: (0.0001, None),
+}    # by LODReduction
 
 
 def lod_write(constant_rva):
@@ -112,7 +121,20 @@ def lod_write(constant_rva):
     return (load + mov + b"\x90").hex()
 
 
-PATCHES += [("LODReduction", LOD_RVA, LOD_INSN, lod_write(at), (n, n)) for n, (_, at) in LOD_CONSTS.items()]
+def lod_write_imm(value):
+    """mov eax, imm32 / vmovd xmm7, eax / mov rax, [0xA02CF00] (16 bytes; rax is dead before mov)."""
+    load = b"\xb8" + struct.pack("<f", value) + b"\xc5\xf9\x6e\xf8"
+    mov = b"\x48\x8b\x05" + struct.pack("<i", 0xA02CF00 - (LOD_RVA + 16))
+    return (load + mov).hex()
+
+
+LOD_MAX = max(LOD_CONSTS)
+PATCHES += [
+    ("LODReduction", LOD_RVA, LOD_INSN,
+     lod_write_imm(value) if at is None else lod_write(at),
+     (n, 255 if n == LOD_MAX else n))
+    for n, (value, at) in LOD_CONSTS.items()
+]
 
 # Render scale of the game's own upscaler (from the Victory plugin). 0x7E93F0 GetRenderSize clamps the
 # dynamic scale to [0.2, bound]; the bound is `vmovss xmm1,[rip+1.0]` at SCALE_RVA. Slot 9 0x28F1E70 seeds
@@ -212,19 +234,19 @@ DisableRayTracing=1
 DisableScreenSpaceReflections=1
 
 [LOD]
-; distancia de detalle: 0 = original, 1 = 25%, 2 = 10%, 3 = 5%
-LODReduction=2
+; distancia de detalle: 0 = original, 1 = 25%, 2 = 10%, 3 = 5%, 4 = 1%, 5 = 0.1%, 6 = 0.01% (lowpoly extremo)
+LODReduction=6
 
 [Textures]
 ; recorte de texturas: 0 = original, 1 = baja antes con la distancia,
 ; 2 = minima tambien de cerca (menos VRAM y menos lectura de disco),
-; 3 = ademas borrosas, 4 = ademas casi lisas (3 y 4 alivian la placa, no la VRAM ni el disco)
-TextureReduction=1
+; 3 = ademas borrosas, 4 = casi lisas, 5 = muy lisas, 6 = colores planos (3-6 alivian la placa, no la VRAM ni el disco)
+TextureReduction=6
 
 [Resolution]
 ; escala de render del upscaler del juego, en porcentaje. 100 = original
 ; valores: 90 80 75 67 60 50 40 33 25 (otro numero sube al siguiente de la lista)
-RenderScale=100
+RenderScale=25
 
 [Sky]
 DisableClouds=1
@@ -236,26 +258,26 @@ DisableSkyDome=1
 DisableMotionBlur=1
 ; de aca para abajo, sin probar en el juego: activar de a pocos
 ; resplandor, destellos de lente, halos de luces
-DisableBloom=0
-DisableLensFlares=0
-DisableLightCoronas=0
+DisableBloom=1
+DisableLensFlares=1
+DisableLightCoronas=1
 ; vineta negra al apuntar o ir rapido
-DisableAimVignette=0
+DisableAimVignette=1
 ; calor en el aire, bordes borrosos, distorsion turbulenta
-DisableHeatHaze=0
-DisableBlurredEdges=0
-DisableTurbulentDistortion=0
+DisableHeatHaze=1
+DisableBlurredEdges=1
+DisableTurbulentDistortion=1
 ; con riesgo: puede dejar la exposicion rara
 DisableLocalExposure=0
 
 [Water]
 ; sin probar: charcos, espuma de estelas
-DisablePuddles=0
-DisableWaterFoam=0
+DisablePuddles=1
+DisableWaterFoam=1
 
 [Characters]
 ; sin probar: 1 = las personas usan siempre su modelo simple, el que el juego usa de lejos
-CharacterReduction=0
+CharacterReduction=1
 ; con riesgo: la piel puede quedar negra
 DisableSubsurfaceScattering=0
 """ + DISK_INI
@@ -295,7 +317,7 @@ REDUCTION = {2: 1, 1: 2}
 def rename_quality(text):
     """`text` with its TextureQuality line (and the comment lines above it) as TextureReduction."""
     def line(match):
-        return "; recorte de texturas: 0 = original, 1 = por distancia, 2 = minima tambien de cerca, 3 = ademas borrosas, 4 = ademas casi lisas\n" \
+        return "; recorte de texturas: 0 = original, 1 = por distancia, 2 = minima tambien de cerca, 3 = ademas borrosas, 4 = casi lisas, 5 = muy lisas, 6 = colores planos\n" \
                f"TextureReduction={REDUCTION.get(int(match[1] or 0), 0)}"
     return re.sub(r"(?mi)^(?:;.*\n)*TextureQuality *= *(\d*).*$", line, text)
 
@@ -475,7 +497,7 @@ def main(game_dir):
         if exe.get_data(rva, len(expect) // 2).hex() != expect:
             raise SystemExit(f"game_scarlett_master.exe differs at {rva:#x} ({key or 'rpf9'}): nothing changed")
     for value, at in [*LOD_CONSTS.values(), *SCALE_CONSTS.values(), TEX_CONST]:
-        if exe.get_data(at, 4) != struct.pack("<f", value):
+        if at is not None and exe.get_data(at, 4) != struct.pack("<f", value):
             raise SystemExit(f"no {value} constant at {at:#x}: nothing changed")
 
     data = dll.read_bytes()
